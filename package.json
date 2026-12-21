@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "scripts": {
+    "test": "bun scripts/test.ts",
+    "test:reset": "bun scripts/test.ts --reset"
+  }
+}
