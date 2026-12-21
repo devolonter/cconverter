@@ -1,0 +1,10 @@
+[package]
+name = "cconverter"
+edition = "2024"
+version = "0.1.0"
+
+[workspace]
+
+[dependencies.rune]
+git = "https://github.com/anomalyco/rune"
+rev = "7d6c910b93b37e563d47d9430858523339258a37"
