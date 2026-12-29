@@ -97,8 +97,9 @@ fn framed_view<S: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Studio, catalog, home};
-    use rune::{App, AppSpec, ElementInfo, Env, Playground, Runtime};
+    use crate::{catalog, home};
+    use cconverter::counter::{self, State};
+    use rune::{App, AppSpec, ElementInfo, Env, Key, KeyEvent, Playground, Runtime};
 
     fn measuring_view(_: &(), cx: &mut Cx<()>) -> El {
         let (w, h) = cx.window_size();
@@ -109,19 +110,28 @@ mod tests {
             .child(text(format!("{w}×{h}")).key("dimensions"))
     }
 
-    fn runtime(args: &[&str]) -> Runtime<()> {
-        let mut studio = Studio {
-            playground: Playground::new().bar(false),
-            preview: None,
-            args: args.iter().map(|arg| arg.to_string()).collect(),
-            standalone: None,
-        };
-        studio.add("Screens/Test", || (), measuring_view, &[]);
-        studio.add("Components/Test", || (), measuring_view, &[]);
-        catalog::register(&mut studio);
+    fn measuring_playground(explicit_size: bool) -> Playground<()> {
+        Playground::new()
+            .bar(false)
+            .story(screen_story(
+                "Screens/Test",
+                || (),
+                measuring_view,
+                explicit_size,
+            ))
+            .story(Story::new("Components/Test", || (), measuring_view).stage(Stage::Fill))
+            .story(screen_story(
+                "Screens/Counter",
+                State::default,
+                |s, cx| counter::view(s, cx.system_dark()),
+                explicit_size,
+            ))
+    }
+
+    fn runtime(playground: Playground<()>) -> Runtime<()> {
         let size = (1060.0, 800.0);
         App::new(AppSpec::new("Test Studio", size, || (), home))
-            .playground(studio.playground)
+            .playground(playground)
             .headless_runtime(size, Env::new(true, 1.0))
     }
 
@@ -165,7 +175,7 @@ mod tests {
 
     #[test]
     fn phone_uses_logical_size_and_fits_the_stage_after_resize() {
-        let mut rt = runtime(&[]);
+        let mut rt = runtime(measuring_playground(false));
         rt.open_playground("Screens/Test", None);
         assert_dimensions(&rt, "414×896");
         assert_centered(&rt);
@@ -180,7 +190,7 @@ mod tests {
 
     #[test]
     fn viewport_presets_are_selectable_and_the_counter_is_interactive() {
-        let mut rt = runtime(&[]);
+        let mut rt = runtime(measuring_playground(false));
         rt.open_playground("Screens/Test", None);
         rt.click("viewport-1");
         assert_dimensions(&rt, "320×568");
@@ -201,36 +211,103 @@ mod tests {
     }
 
     #[test]
-    fn converter_picker_remains_interactive_inside_the_clipped_phone_frame() {
-        let mut rt = runtime(&[]);
+    fn converter_starts_empty_and_commits_one_rate_date_inside_the_same_phone_frame() {
+        let mut rt = runtime(catalog::playground(false));
         rt.open_playground(catalog::DEFAULT, None);
         assert_centered(&rt);
         assert!(element(&rt, "screen-viewport").clips);
+        let caption = |rt: &Runtime<()>, key: &str| element(rt, key).text.unwrap();
+        assert_eq!(caption(&rt, "result"), "0");
+        assert_eq!(caption(&rt, "from-label"), "From");
+        assert_eq!(caption(&rt, "to-label"), "To");
+        assert_eq!(caption(&rt, "exchange-rate"), "1 USD = 3.9200 PLN");
+        assert_eq!(caption(&rt, "rate-date-scope"), "Today");
+        assert!(rt.find("term-0").is_none());
+
+        let settle = |rt: &mut Runtime<()>| {
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+        };
+        rt.click("from");
+        settle(&mut rt);
+        rt.click("recent-EUR");
+        settle(&mut rt);
         rt.click("to");
-        rt.settle_all();
-        rt.frame(1.0 / 60.0);
+        settle(&mut rt);
         let picker = element(&rt, "picker").rect;
         let phone = element(&rt, "screen-viewport").rect;
         assert!((picker[0] - phone[0]).abs() <= 1.0);
         assert!((picker[2] - phone[2]).abs() <= 1.0);
         assert!((picker[1] + picker[3] - phone[1] - phone[3]).abs() <= 1.0);
-        rt.click("recent-EUR");
-        rt.settle_all();
-        rt.frame(1.0 / 60.0);
-        assert_eq!(element(&rt, "result").text.as_deref(), Some("287.35"));
+        rt.key(KeyEvent::from(Key::Text("GBP".into())));
+        rt.click("pick-GBP");
+        settle(&mut rt);
         assert!(rt.find("picker").is_none());
+
+        for key in ["2", "0", "+", "5", "currency"] {
+            rt.click(key);
+        }
+        settle(&mut rt);
+        rt.click("recent-USD");
+        settle(&mut rt);
+        assert_eq!(caption(&rt, "result"), "20.92");
+        assert_eq!(caption(&rt, "exchange-rate"), "1 EUR = 0.8500 GBP");
+        let terms =
+            |rt: &Runtime<()>| ["term-0", "term-1", "term-2"].map(|key| element(rt, key).rect);
+        let expression = terms(&rt);
+
+        rt.click("rate-date-icon");
+        settle(&mut rt);
+        assert_eq!(
+            element(&rt, "rate-date-panel").rect,
+            element(&rt, "keypad").rect
+        );
+        assert!(rt.find("rate-date-apply").is_none());
+        rt.click("rate-date-day-10");
+        settle(&mut rt);
+        assert!(rt.find("rate-date-panel").is_none());
+        assert!(element(&rt, "calculation-rate-date").focused);
+        assert_eq!(caption(&rt, "result"), "21.07");
+        assert_eq!(caption(&rt, "exchange-rate"), "1 EUR = 0.8569 GBP");
+        assert_eq!(caption(&rt, "rate-date-scope"), "Jan 10, 2025");
+        assert_eq!(terms(&rt), expression);
+
+        for use_escape in [false, true] {
+            rt.click("calculation-rate-date");
+            settle(&mut rt);
+            if use_escape {
+                rt.key(KeyEvent::from(Key::Escape));
+            } else {
+                rt.click("rate-date-close");
+            }
+            settle(&mut rt);
+            assert!(rt.find("rate-date-panel").is_none());
+            assert!(element(&rt, "calculation-rate-date").focused);
+            assert_eq!(caption(&rt, "rate-date-scope"), "Jan 10, 2025");
+            assert_eq!(caption(&rt, "result"), "21.07");
+            assert_eq!(terms(&rt), expression);
+        }
+        rt.click("extras-toggle");
+        settle(&mut rt);
+        rt.click("history");
+        settle(&mut rt);
+        assert_eq!(
+            element(&rt, "history-panel").rect,
+            element(&rt, "keypad").rect
+        );
+        rt.click("close");
+        settle(&mut rt);
+        assert_eq!(caption(&rt, "result"), "21.07");
     }
 
     #[test]
     fn explicit_stage_size_and_component_previews_fill_the_stage() {
-        for args in [["--stage", "594x800"], ["--size", "1060x800"]] {
-            let mut rt = runtime(&args);
-            rt.open_playground("Screens/Test", None);
-            assert_dimensions(&rt, "594×800");
-            assert!(rt.find("screen-viewport").is_none());
-        }
+        let mut rt = runtime(measuring_playground(true));
+        rt.open_playground("Screens/Test", None);
+        assert_dimensions(&rt, "594×800");
+        assert!(rt.find("screen-viewport").is_none());
 
-        let mut rt = runtime(&[]);
+        let mut rt = runtime(measuring_playground(false));
         rt.open_playground("Components/Test", None);
         assert_dimensions(&rt, "594×800");
         assert!(rt.find("screen-viewport").is_none());

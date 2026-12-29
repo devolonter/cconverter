@@ -1,44 +1,13 @@
-use crate::Studio;
 use rune::{
     Beat, Color, Curve, Cx, Easing, El, Icon, Sequence, TextEdit, TextStyle, Transition, Tx, col,
     icon, row, text,
 };
+use std::borrow::Cow;
 
+mod dates;
 mod history;
 mod picker;
 use picker::{Currency, EUR, GBP, PLN, USD};
-
-pub(super) fn register(studio: &mut Studio) {
-    studio.add(
-        super::DEFAULT,
-        Demo::default,
-        view,
-        &[
-            ("Default", |s| *s = Demo::default()),
-            ("Expand", |s| *s = Demo::study(false)),
-            ("Expanded", |s| *s = Demo::study(true)),
-            ("History", |s| *s = Demo::history(false)),
-            ("EmptyHistory", |s| *s = Demo::history(true)),
-            ("Long", |s| *s = Demo::long()),
-            ("Empty", |s| {
-                *s = Demo {
-                    tokens: vec![],
-                    ..Demo::default()
-                }
-            }),
-        ],
-    );
-    studio.add(
-        "Screens/Currency picker",
-        || Demo::picker(""),
-        view,
-        &[
-            ("Default", |s| *s = Demo::picker("")),
-            ("Search", |s| *s = Demo::picker("dollar")),
-            ("No matches", |s| *s = Demo::picker("xyz")),
-        ],
-    );
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
@@ -47,7 +16,8 @@ enum Target {
     Amount,
 }
 
-struct Demo {
+pub(super) struct Demo {
+    dates: Option<dates::Dates>,
     history_open: bool,
     history_empty: bool,
     copied: u32,
@@ -68,7 +38,27 @@ enum Token {
 
 impl Default for Demo {
     fn default() -> Self {
+        Self::new(
+            vec![
+                Token::Amount(None, "250".into()),
+                Token::Op("+"),
+                Token::Amount(Some(EUR), "85".into()),
+                Token::Op("−"),
+                Token::Amount(Some(GBP), "24".into()),
+            ],
+            None,
+        )
+    }
+}
+
+impl Demo {
+    pub(super) fn initial() -> Self {
+        Self::new(Vec::new(), Some(dates::Dates::single_rate()))
+    }
+
+    fn new(tokens: Vec<Token>, dates: Option<dates::Dates>) -> Self {
         Self {
+            dates,
             history_open: false,
             history_empty: false,
             copied: 0,
@@ -76,20 +66,13 @@ impl Default for Demo {
             result_revision: 0,
             from: USD,
             to: PLN,
-            tokens: vec![
-                Token::Amount(None, "250".into()),
-                Token::Op("+"),
-                Token::Amount(Some(EUR), "85".into()),
-                Token::Op("−"),
-                Token::Amount(Some(GBP), "24".into()),
-            ],
+            tokens,
             target: None,
             query: TextEdit::new(""),
         }
     }
-}
 
-impl Demo {
+    #[cfg(test)]
     fn history(empty: bool) -> Self {
         Self {
             history_open: true,
@@ -98,6 +81,7 @@ impl Demo {
         }
     }
 
+    #[cfg(test)]
     fn study(expanded: bool) -> Self {
         Self {
             expanded,
@@ -132,6 +116,7 @@ impl Demo {
         s
     }
 
+    #[cfg(test)]
     fn picker(query: &str) -> Self {
         Self {
             target: Some(Target::Destination),
@@ -231,12 +216,20 @@ impl Demo {
             }
         }
         if self.target.is_none() {
+            if let Some(dates) = &mut self.dates {
+                dates.keep_amounts(&self.tokens);
+            }
             self.recalculated(previous);
             tx.scroll_into_view("caret");
         }
     }
 
-    fn recalculated(&mut self, previous: &str) {
+    fn recalculated(&mut self, previous: Cow<'static, str>) {
+        if self.history_open
+            && let Some(dates) = &mut self.dates
+        {
+            dates.reset();
+        }
         self.copied = 0;
         let result = self.result();
         if result != previous && result != "—" {
@@ -244,8 +237,18 @@ impl Demo {
         }
     }
 
-    // Only the illustrated examples have quotes. Never reuse an old result for a new expression.
-    fn result(&self) -> &'static str {
+    fn result(&self) -> Cow<'static, str> {
+        if let Some(dates) = &self.dates {
+            let result = dates.result(self);
+            if result != "—" || !dates.uses_latest_rate() {
+                return result;
+            }
+        }
+        self.fixture_result().into()
+    }
+
+    // Fixture results require an exact expression and currency pair.
+    fn fixture_result(&self) -> &'static str {
         if self.tokens == Self::discount_tokens() && self.from == USD && self.to == PLN {
             return "1,207.13";
         }
@@ -354,32 +357,58 @@ static DELETE: Icon = Icon {
     body: r#"<path d="M8 5H20Q22 5 22 7V17Q22 19 20 19H8L2 12Z M11 9.5L16 14.5 M16 9.5L11 14.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-fn selector(code: Currency, source: bool, p: &Palette, s: &Demo) -> El {
-    let (key, target) = if source {
-        ("from", Target::Source)
+fn selector(code: Currency, source: bool, p: &Palette, s: &Demo, w: f32) -> El {
+    let (key, prefix_key, prefix, target) = if source {
+        ("from", "from-label", "From", Target::Source)
     } else {
-        ("to", Target::Destination)
+        ("to", "to-label", "To", Target::Destination)
     };
     let active = s.target == Some(target);
     let tint = if active { p.accent } else { p.ink };
+    let (padding, gap) = if w < 310.0 {
+        (6.0, 3.0)
+    } else if w < 350.0 {
+        (8.0, 4.0)
+    } else {
+        (12.0, 7.0)
+    };
+    let narrow = w < 350.0;
     button(key, &format!("Convert {key} {}", code.name))
         .on_press(move |s: &mut Demo, tx: &mut Tx| s.open(target, tx))
         .h(36.0)
-        .px(12.0)
+        .px(padding)
         .radius(18.0)
-        .gap(7.0)
+        .gap(gap)
         .fill(if active {
             p.accent.alpha(0.13)
         } else {
             p.panel
         })
         .border(1.0, p.accent.alpha(if active { 0.6 } else { 0.0 }))
-        .child(label(code.flag, 19.0, 400.0, p.ink))
-        .child(label(code.code, 15.0, 600.0, tint))
-        .child(icon(&CHEVRON, 14.0).color(if active { tint } else { p.muted }))
+        .child(label(prefix, if narrow { 11.0 } else { 12.0 }, 500.0, p.muted).key(prefix_key))
+        .child(label(
+            code.flag,
+            if narrow { 17.0 } else { 19.0 },
+            400.0,
+            p.ink,
+        ))
+        .child(label(
+            code.code,
+            if narrow { 14.0 } else { 15.0 },
+            600.0,
+            tint,
+        ))
+        .child(
+            icon(&CHEVRON, if narrow { 12.0 } else { 14.0 }).color(if active {
+                tint
+            } else {
+                p.muted
+            }),
+        )
 }
 
 const LINE_GAP: f32 = 6.0;
+const SHORT_DISPLAY_HEIGHT: f32 = 600.0;
 
 fn equal_mark(color: Color) -> El {
     let bar = || rune::el().size(18.0, 2.5).radius(1.25).fill(color);
@@ -464,6 +493,7 @@ fn divider(s: &Demo, p: &Palette) -> El {
 }
 
 fn expression(s: &Demo, p: &Palette, size: f32, padding: f32) -> El {
+    let amount_dates = s.dates.as_ref().filter(|dates| dates.shows_amount_dates());
     let has_extras = s
         .tokens
         .iter()
@@ -474,17 +504,22 @@ fn expression(s: &Demo, p: &Palette, size: f32, padding: f32) -> El {
         .align_content(rune::AlignContent::Start)
         .gap(if has_extras { 3.0 } else { LINE_GAP });
     let caret = || {
-        rune::el()
-            .key("caret")
-            .size(2.0, size)
-            .fill(if s.target.is_none() && !s.history_open {
+        rune::el().key("caret").size(2.0, size).fill(
+            if s.target.is_none()
+                && !s.history_open
+                && s.dates.as_ref().is_none_or(|dates| dates.edit.is_none())
+            {
                 p.accent
             } else {
                 Color::TRANSPARENT
-            })
+            },
+        )
     };
     for (index, token) in s.tokens.iter().enumerate() {
-        let mut term = row().key(format!("term-{index}")).center_y().gap(2.0);
+        let mut term = row().center_y().gap(2.0);
+        if amount_dates.is_some() {
+            term = term.h((size * 1.25).max(36.0));
+        }
         term = match token {
             Token::Op(op @ ("(" | ")" | "%")) => {
                 term.child(label(op, size * 0.81, 390.0, p.muted).offset(0., -size * 0.025))
@@ -530,7 +565,13 @@ fn expression(s: &Demo, p: &Palette, size: f32, padding: f32) -> El {
         if index + 1 == s.tokens.len() {
             term = term.child(caret());
         }
-        line = line.child(term);
+        if let Some(dates) = amount_dates
+            && let Token::Amount(code, n) = token
+            && s.tokens.get(index + 1) != Some(&Token::Op("%"))
+        {
+            term = dates.amount(index, code.unwrap_or(s.from), n, term, p);
+        }
+        line = line.child(term.key(format!("term-{index}")));
     }
     if s.tokens.is_empty() {
         line = line.child(
@@ -586,6 +627,14 @@ static HANDLE: Icon = Icon {
     view: 32.0,
     body: r#"<path d="M3 19L16 13L29 19" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+const KEY_ROWS: [[&str; 4]; 5] = [
+    ["clear", "delete", "swap", "currency"],
+    ["7", "8", "9", "÷"],
+    ["4", "5", "6", "×"],
+    ["1", "2", "3", "−"],
+    ["0", "00", ".", "+"],
+];
 
 fn extra_keys(s: &Demo, p: &Palette, width: f32, gap: f32, height: f32) -> El {
     let mut keys = row().key("extras").gap(gap).center();
@@ -692,13 +741,7 @@ fn keypad(
                 .child(keys),
         ),
     );
-    for keys in [
-        ["clear", "delete", "swap", "currency"],
-        ["7", "8", "9", "÷"],
-        ["4", "5", "6", "×"],
-        ["1", "2", "3", "−"],
-        ["0", "00", ".", "+"],
-    ] {
+    for keys in KEY_ROWS {
         let mut line = row().gap(column_gap);
         for key in keys {
             let (name, fill, face) = match key {
@@ -753,7 +796,7 @@ fn keypad(
     pad
 }
 
-fn view(s: &Demo, cx: &mut Cx<Demo>) -> El {
+pub(super) fn view(s: &Demo, cx: &mut Cx<Demo>) -> El {
     let p = Palette::new(cx.system_dark());
     let (w, h) = cx.window_size();
     let chrome = cx.chrome_insets();
@@ -770,14 +813,14 @@ fn view(s: &Demo, cx: &mut Cx<Demo>) -> El {
     let pad_inset = if compact { 7.0 } else { 18.0 };
     let display_gap = if compact {
         4.0
-    } else if h < 600.0 {
+    } else if h < SHORT_DISPLAY_HEIGHT {
         10.0
     } else {
         12.0
     };
     let input_padding = if compact {
         3.0
-    } else if h < 600.0 {
+    } else if h < SHORT_DISPLAY_HEIGHT {
         8.0
     } else {
         12.0
@@ -797,22 +840,57 @@ fn view(s: &Demo, cx: &mut Cx<Demo>) -> El {
     } else {
         (h * 0.05).clamp(26.0, 44.0).floor()
     };
-    let extra_space = toggle_h + extra_h + gap - pad_inset;
+    let key_rows = KEY_ROWS.len() as f32;
+    let keypad_fixed_height = key_rows * gap + pad_inset + toggle_h;
+    let date_space = if s
+        .dates
+        .as_ref()
+        .is_some_and(dates::Dates::shows_amount_dates)
+    {
+        if h < 765.0 { 10.0 } else { 20.0 }
+    } else {
+        0.0
+    };
     let display_min = top
         + 3.0 * display_gap
         + 36.0
         + result_size * 1.25
         + lines * expression_size * 1.25
         + (lines - 1.0) * LINE_GAP
-        + 2.0 * input_padding;
+        + 2.0 * input_padding
+        + date_space;
     let size = ((w - 48.0 - 3.0 * gap) / 4.0)
-        .min((h - display_min - 2.0 * pad_inset - 4.0 * gap - extra_space) / 5.0)
+        .min((h - display_min - keypad_fixed_height - extra_h) / key_rows)
         .clamp(if compact { 18.0 } else { 20.0 }, 84.0)
         .floor();
-    let rate = s.from.rate_to(s.to);
+    let keypad_height =
+        key_rows * size + keypad_fixed_height + if s.expanded { extra_h } else { 0.0 };
+    let date_panel = s.dates.as_ref().and_then(|dates| {
+        let expression_top = top + 36.0 + display_gap + input_padding;
+        dates.panel(
+            s,
+            &p,
+            (w, h),
+            keypad_height,
+            h - display_min.ceil(),
+            expression_top..(expression_top + expression_size * 1.25),
+        )
+    });
+    let rate_view = if let Some(dates) = &s.dates {
+        dates.trigger(s, &p, (w, h))
+    } else {
+        let rate = s.from.rate_to(s.to);
+        label(
+            &format!("1 {} = {rate} {}", s.from.code, s.to.code),
+            if w < 310.0 { 11.5 } else { 13.0 },
+            500.0,
+            p.muted,
+        )
+        .key("exchange-rate")
+    };
     let result = s.result();
     let copyable = result != "—";
-    let result_view = number(result, result_size, p.result, true).key("result");
+    let result_view = number(&result, result_size, p.result, true).key("result");
     let result_view = if copyable {
         result_view
             .role("button")
@@ -841,16 +919,9 @@ fn view(s: &Demo, cx: &mut Cx<Demo>) -> El {
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(selector(s.from, true, &p, s))
-                .child(
-                    label(
-                        &format!("1 {} = {rate} {}", s.from.code, s.to.code),
-                        if w < 310.0 { 11.5 } else { 13.0 },
-                        500.0,
-                        p.muted,
-                    )
-                    .key("exchange-rate"),
-                ),
+                .gap(6.0)
+                .child(selector(s.from, true, &p, s, w))
+                .child(rate_view),
         )
         .child(expression(s, &p, expression_size, input_padding))
         .child(
@@ -858,19 +929,25 @@ fn view(s: &Demo, cx: &mut Cx<Demo>) -> El {
                 .w_full()
                 .center_y()
                 .justify_between()
-                .child(selector(s.to, false, &p, s))
+                .child(selector(s.to, false, &p, s, w))
                 .child(result_view),
         );
-    let converter = col()
+    let mut converter = col()
         .key("converter")
         .w_full()
         .h_full()
         .fill(p.bg)
-        .child(display)
-        .child(keypad(s, &p, size, gap, pad_inset, w, (toggle_h, extra_h)));
+        .child(display);
+    if let Some((display_reserve, _)) = &date_panel
+        && *display_reserve > 0.0
+    {
+        converter = converter.child(rune::el().h(*display_reserve));
+    }
+    let converter = converter.child(keypad(s, &p, size, gap, pad_inset, w, (toggle_h, extra_h)));
     let root = col().w_full().h_full().fill(p.bg).child(converter);
-    let keypad_height = 5.0 * size + 4.0 * gap + 2.0 * pad_inset + extra_space
-        - if !s.expanded { extra_h } else { 0. };
+    if let Some((_, panel)) = date_panel {
+        return root.child(panel);
+    }
     if s.history_open {
         return root.child(history::view(s, &p, w, h - keypad_height, keypad_height));
     }
@@ -1623,7 +1700,7 @@ mod tests {
                 ("recent-EUR", "recent-rate-EUR", false),
                 ("recent-PLN", "recent-rate-PLN", true),
                 ("pick-EUR", "rate-EUR", false),
-                ("pick-PLN", "rate-PLN", true),
+                ("pick-PLN", "rate-PLN", false),
             ] {
                 let element = rt
                     .elements()
@@ -1660,6 +1737,19 @@ mod tests {
                 assert_eq!(style.size, 12.0);
                 assert_eq!(style.weight, 400.0);
             }
+            let mut filtered = Runtime::new(
+                Demo::picker("pln"),
+                view,
+                (375.0, 667.0),
+                Env::new(dark, 2.0),
+            );
+            filtered.frame(0.0);
+            let selected = element(&filtered, "pick-PLN");
+            assert_eq!(selected.fill, p.accent.alpha(0.10));
+            assert_eq!(selected.border_color, Some(p.accent.alpha(0.45)));
+            assert!(selected.focusable);
+            filtered.click("pick-PLN");
+            assert!(filtered.state.target.is_none());
         }
     }
 

@@ -27,12 +27,15 @@ const fn currency(
 
 impl Currency {
     pub(super) fn rate_to(self, destination: Currency) -> String {
-        let rate = self.pln / destination.pln;
-        if rate < 0.01 {
-            format!("{rate:.6}")
-        } else {
-            format!("{rate:.4}")
-        }
+        format_rate(self.pln / destination.pln)
+    }
+}
+
+pub(super) fn format_rate(rate: f64) -> String {
+    if rate < 0.01 {
+        format!("{rate:.6}")
+    } else {
+        format!("{rate:.4}")
     }
 }
 
@@ -112,10 +115,14 @@ impl Target {
     }
 
     fn rate(self, s: &Demo, c: Currency) -> String {
-        match self {
-            Self::Destination => s.from.rate_to(c),
-            Self::Source | Self::Amount => c.rate_to(s.to),
-        }
+        let (from, to) = match self {
+            Self::Destination => (s.from, c),
+            Self::Source | Self::Amount => (c, s.to),
+        };
+        s.dates
+            .as_ref()
+            .and_then(|dates| dates.picker_rate(from, to))
+            .unwrap_or_else(|| from.rate_to(to))
     }
 }
 
@@ -146,6 +153,7 @@ fn grid(
 ) -> El {
     let cell_w = (width - (COLUMNS - 1) as f32 * CELL_GAP) / COLUMNS as f32;
     let direction = target.direction(s);
+    let highlight_selected = recent || !s.query.text.trim().is_empty();
     let narrow = width < 310.0;
     let tight = cell_w < 88.0;
     let (inset, gap) = if tight {
@@ -159,7 +167,8 @@ fn grid(
     for chunk in currencies.chunks(COLUMNS) {
         let mut line = row().w_full().gap(CELL_GAP);
         for &c in chunk {
-            let active = c == selected;
+            let selected = c == selected;
+            let active = selected && highlight_selected;
             let rate = target.rate(s, c);
             let tint = if active { p.accent } else { p.ink };
             let mut item = choice(c, recent, p)
@@ -169,7 +178,7 @@ fn grid(
                     "{} {} · {rate} {direction}{}",
                     c.name,
                     c.code,
-                    if active { ", selected" } else { "" }
+                    if selected { ", selected" } else { "" }
                 ));
             if active {
                 item = item
