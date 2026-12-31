@@ -301,6 +301,40 @@ mod tests {
     }
 
     #[test]
+    fn scaled_converter_opens_its_amount_calendar_during_a_held_pointer_press() {
+        let mut rt = runtime(catalog::playground(false));
+        rt.set_viewport((1060.0, 800.0), 2.0);
+        rt.open_playground(catalog::DEFAULT, None);
+        assert!(element(&rt, "screen-viewport").rect[2] < PHONE_SIZE.0);
+        rt.click("1");
+        rt.click("currency");
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+
+        let [x, y, w, h] = element(&rt, "recent-EUR").rect;
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.frame(0.1);
+        assert!(
+            rt.next_wake()
+                .is_some_and(|delay| (0.39..=0.51).contains(&delay.as_secs_f64()))
+        );
+        rt.pointer_move(x + 8.0, y);
+        rt.frame(0.6);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            element(&rt, "rate-date-heading").text.as_deref(),
+            Some("Rate date · EUR 1")
+        );
+        assert_eq!(element(&rt, "result").text.as_deref(), Some("3.92"));
+        rt.pointer_up(x + 8.0, y);
+        rt.frame(0.0);
+        assert!(rt.find("rate-date-panel").is_some());
+    }
+
+    #[test]
     fn explicit_stage_size_and_component_previews_fill_the_stage() {
         let mut rt = runtime(measuring_playground(true));
         rt.open_playground("Screens/Test", None);

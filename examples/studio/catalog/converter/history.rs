@@ -12,7 +12,19 @@ pub(super) fn quotes() -> [Quote; 8] {
     use Token::{Amount, Op};
     let a = |value: &str| Amount(None, value.into());
     [
-        ("14:32", USD, PLN, Demo::default().tokens, "1,221.25"),
+        (
+            "14:32",
+            USD,
+            PLN,
+            vec![
+                a("250"),
+                Op("+"),
+                Amount(Some(EUR), "85".into()),
+                Op("−"),
+                Amount(Some(GBP), "24".into()),
+            ],
+            "1,221.25",
+        ),
         (
             "12:18",
             EUR,
@@ -79,6 +91,7 @@ fn entry(index: usize, quote: Quote, p: &Palette, w: f32) -> El {
         .on_press(move |s: &mut Demo, tx: &mut Tx| {
             let previous = s.result();
             s.tokens.clone_from(&tokens);
+            s.dates.clear_amounts();
             s.from = from;
             s.to = to;
             s.recalculated(previous);

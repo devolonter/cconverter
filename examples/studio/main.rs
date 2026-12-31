@@ -37,11 +37,7 @@ fn main() -> Result<(), String> {
             return Err("Choose one preview or the playground".into());
         }
         let name = args.remove(i);
-        if name != catalog::DEFAULT {
-            return Err(format!("Unknown preview: {name}"));
-        }
-        catalog::run_preview(args);
-        return Ok(());
+        return catalog::run_preview(&name, args);
     }
 
     if !args.iter().any(|arg| arg == "--playground") {

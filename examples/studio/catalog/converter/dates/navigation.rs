@@ -22,7 +22,7 @@ const MONTHS: [(&str, &str); 12] = [
 
 const MONTH_TRIGGER: &str = "rate-date-month-trigger";
 const YEAR_TRIGGER: &str = "rate-date-year-trigger";
-const PREVIOUS: Icon = Icon {
+pub(super) const PREVIOUS: Icon = Icon {
     name: "rate-date-previous",
     view: 24.0,
     body: r#"<path d="M14.4 4.8 7.2 12l7.2 7.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -213,7 +213,7 @@ enum Action {
 }
 
 fn navigate(s: &mut Demo, tx: &mut Tx, action: Action) {
-    if let Some(edit) = s.dates.as_mut().and_then(|dates| dates.edit.as_mut()) {
+    if let Some(edit) = s.dates.edit.as_mut() {
         edit.calendar.activate(action, tx);
     }
 }

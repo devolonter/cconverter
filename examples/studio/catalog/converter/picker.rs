@@ -1,4 +1,37 @@
 use super::*;
+use std::time::Duration;
+
+const DATE_HOLD_DELAY: Duration = Duration::from_millis(500);
+const DATE_HOLD_SLOP: f32 = 10.0;
+const TOUCH_HOLD_SLOP: f32 = 8.0;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct CurrencyCard {
+    currency: Currency,
+    recent: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum AmountHold {
+    #[default]
+    Idle,
+    Pressing(CurrencyCard),
+    Cancelled(CurrencyCard),
+}
+
+impl AmountHold {
+    fn cancel(&mut self, tx: &mut Tx) {
+        if let Self::Pressing(card) = *self {
+            *self = Self::Cancelled(card);
+        } else {
+            tx.live_only();
+        }
+    }
+
+    fn cancelled(self, card: CurrencyCard) -> bool {
+        matches!(self, Self::Cancelled(cancelled) if cancelled == card)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Currency {
@@ -26,8 +59,8 @@ const fn currency(
 }
 
 impl Currency {
-    pub(super) fn rate_to(self, destination: Currency) -> String {
-        format_rate(self.pln / destination.pln)
+    pub(super) fn pln_rate(self) -> f64 {
+        self.pln
     }
 }
 
@@ -86,9 +119,27 @@ pub(super) static CLOSE: Icon = Icon {
     body: r#"<path d="M5 5L19 19 M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>"#,
 };
 
-fn choice(c: Currency, recent: bool, p: &Palette) -> El {
+pub(super) fn choice_key(c: Currency, recent: bool) -> String {
     let prefix = if recent { "recent" } else { "pick" };
-    button(&format!("{prefix}-{}", c.code), c.name)
+    format!("{prefix}-{}", c.code)
+}
+
+fn open_currency_date(s: &mut Demo, tx: &mut Tx, c: Currency, recent: bool) {
+    let index = s.amount_index();
+    s.dates.prepare_currency(index, c, recent);
+    tx.read_scroll_offset("expression", |s: &mut Demo, position, _| {
+        s.dates
+            .set_expression_overflows(position.is_some_and(|pos| pos.max[1] > 0.0));
+    });
+    dates::focus_editor(tx);
+}
+
+fn choice(c: Currency, recent: bool, with_date: bool, p: &Palette) -> El {
+    let card = CurrencyCard {
+        currency: c,
+        recent,
+    };
+    let item = button(&choice_key(c, recent), c.name)
         .hover(p.ink.alpha(0.05))
         .press(p.ink.alpha(0.09))
         .focus_ring(2.0, -2.0, p.accent)
@@ -97,13 +148,63 @@ fn choice(c: Currency, recent: bool, p: &Palette) -> El {
             match s.target {
                 Some(Target::Source) => s.from = c,
                 Some(Target::Destination) => s.to = c,
-                Some(Target::Amount) => *s.amount().0 = Some(c),
+                Some(Target::Amount)
+                    if s.amount_hold.cancelled(card) && tx.press_point().is_some() =>
+                {
+                    return;
+                }
+                Some(Target::Amount) => s.choose_amount_currency(s.amount_index(), c),
                 None => (),
             }
             s.recalculated(previous);
+            if s.amount_target.is_none() {
+                tx.scroll_into_view("caret");
+            }
             s.dismiss(tx);
-            tx.scroll_into_view("caret");
-        })
+        });
+    if with_date {
+        item.click_slop(DATE_HOLD_SLOP)
+            .touch_drag_axis(true)
+            .on_drag(move |s: &mut Demo, drag, tx| match drag.phase {
+                rune::Phase::Down => {
+                    s.amount_hold = AmountHold::Pressing(card);
+                    // Schedule one repeat against the held press instead of re-hit-testing its origin.
+                    tx.drag_repeat_after(DATE_HOLD_DELAY);
+                }
+                rune::Phase::Move => {
+                    let moved = if drag.touch {
+                        drag.dx.hypot(drag.dy) > TOUCH_HOLD_SLOP
+                    } else {
+                        drag.dx.abs().max(drag.dy.abs()) > DATE_HOLD_SLOP
+                    };
+                    if moved {
+                        s.amount_hold.cancel(tx);
+                    } else if tx.drag_repeat()
+                        && matches!(s.amount_hold, AmountHold::Pressing(held) if held == card)
+                    {
+                        s.amount_hold = AmountHold::Idle;
+                        tx.cancel_pointer();
+                        open_currency_date(s, tx, c, recent);
+                    } else {
+                        tx.live_only();
+                    }
+                }
+                rune::Phase::Up => {
+                    if matches!(s.amount_hold, AmountHold::Pressing(held) if held == card) {
+                        s.amount_hold = AmountHold::Idle;
+                    }
+                }
+            })
+            .on_key_preview(move |s: &mut Demo, event, tx| {
+                if event.key == rune::Key::Enter && event.mods.shift {
+                    open_currency_date(s, tx, c, recent);
+                    return true;
+                }
+                false
+            })
+    } else {
+        item
+    }
 }
 
 impl Target {
@@ -119,10 +220,8 @@ impl Target {
             Self::Destination => (s.from, c),
             Self::Source | Self::Amount => (c, s.to),
         };
-        s.dates
-            .as_ref()
-            .and_then(|dates| dates.picker_rate(from, to))
-            .unwrap_or_else(|| from.rate_to(to))
+        let amount = (self == Self::Amount).then(|| s.amount_index());
+        s.dates.picker_rate(from, to, amount)
     }
 }
 
@@ -155,6 +254,7 @@ fn grid(
     let direction = target.direction(s);
     let highlight_selected = recent || !s.query.text.trim().is_empty();
     let narrow = width < 310.0;
+    let with_date = target == Target::Amount;
     let tight = cell_w < 88.0;
     let (inset, gap) = if tight {
         (1.0, 2.0)
@@ -171,14 +271,19 @@ fn grid(
             let active = selected && highlight_selected;
             let rate = target.rate(s, c);
             let tint = if active { p.accent } else { p.ink };
-            let mut item = choice(c, recent, p)
+            let mut item = choice(c, recent, with_date, p)
                 .size(cell_w, CELL_HEIGHT)
                 .radius(12.0)
                 .label(format!(
-                    "{} {} · {rate} {direction}{}",
+                    "{} {} · {rate} {direction}{}{}",
                     c.name,
                     c.code,
-                    if selected { ", selected" } else { "" }
+                    if selected { ", selected" } else { "" },
+                    if with_date {
+                        ", Shift+Enter for rate date"
+                    } else {
+                        ""
+                    },
                 ));
             if active {
                 item = item
@@ -233,7 +338,7 @@ pub(super) fn view(s: &Demo, target: Target, p: &Palette, w: f32, top: f32, h: f
         Target::Destination => ("Convert to", s.to),
         Target::Amount => (
             "Amount currency",
-            match s.tokens.last() {
+            match s.tokens.get(s.amount_index()) {
                 Some(Token::Amount(Some(code), _)) => *code,
                 _ => s.from,
             },
@@ -275,6 +380,15 @@ pub(super) fn view(s: &Demo, target: Target, p: &Palette, w: f32, top: f32, h: f
         .gap(7.0)
         .pb(14.0)
         .scroll(rune::ScrollSpec::default());
+    if target == Target::Amount {
+        list = list.on_scroll_offset_state(|s: &mut Demo, pos, tx| {
+            if matches!(pos.source, rune::ScrollSource::Direct) {
+                s.amount_hold.cancel(tx);
+            } else {
+                tx.live_only();
+            }
+        });
+    }
     if query.is_empty() {
         let mut recents = RECENT;
         if !recents.contains(&selected) {
@@ -329,7 +443,7 @@ pub(super) fn view(s: &Demo, target: Target, p: &Palette, w: f32, top: f32, h: f
             .on_press(Demo::dismiss)
             .child(icon(&CLOSE, 16.0).color(p.ink)),
     );
-    col()
+    let picker = col()
         .absolute(0.0, top)
         .size(w, h)
         .key("picker")
@@ -352,6 +466,20 @@ pub(super) fn view(s: &Demo, target: Target, p: &Palette, w: f32, top: f32, h: f
         .gap(14.0)
         .corners([24.0, 24.0, 0.0, 0.0])
         .fill(p.panel)
-        .child(bar)
-        .child(list)
+        .child(bar);
+    if target == Target::Amount {
+        let return_to = s
+            .amount_target
+            .map_or_else(|| "currency".into(), |index| format!("term-{index}"));
+        picker
+            .focus_return(return_to)
+            .gap(8.0)
+            .child(
+                label("Hold a currency to choose a date", 12.0, 500.0, p.muted)
+                    .key("date-picker-hint"),
+            )
+            .child(list)
+    } else {
+        picker.child(list)
+    }
 }

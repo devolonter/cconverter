@@ -4,13 +4,12 @@ use std::ops::Range;
 mod navigation;
 use navigation::{CalendarView, Month};
 
-const MONTH: &str = "January 2025";
 const TODAY_DAY: u8 = 31;
 const YESTERDAY: Date = Date::January(TODAY_DAY - 1);
 const WEEK_AGO: Date = Date::January(TODAY_DAY - 7);
-const DEFAULT: Date = Date::January(3);
 const TRIGGER: &str = "calculation-rate-date";
 const CLOSE: &str = "rate-date-close";
+const INHERIT_HEIGHT: f32 = 38.0;
 const DAY_HEADER_GAP: f32 = 3.0;
 const WEEKDAYS_HEIGHT: f32 = 22.0;
 const SIX_WEEK_GRID_GAP: f32 = 11.0;
@@ -23,8 +22,9 @@ static CALENDAR: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18"/></g>"#,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Date {
+    #[default]
     Latest,
     January(u8),
     Historical(Month, u8),
@@ -33,7 +33,7 @@ enum Date {
 impl Date {
     fn caption(self) -> String {
         match self {
-            Self::Latest => "Latest".into(),
+            Self::Latest => "Today".into(),
             Self::January(day) => format!("Jan {day}"),
             Self::Historical(month, day) => format!("{} {day}, {}", month.short_name(), month.year),
         }
@@ -49,7 +49,7 @@ impl Date {
     fn rate(self, from: Currency, to: Currency) -> f64 {
         let pln = |currency: Currency| {
             // Illustrative prices use the Studio picker’s latest quote as a baseline.
-            let latest = currency.rate_to(PLN).parse::<f64>().unwrap_or(1.0);
+            let latest = currency.pln_rate();
             let adjustment = match (self, currency.code) {
                 (Self::January(day), "USD") => f64::from(32 - day) * 0.002,
                 (Self::January(day), "EUR") => f64::from(32 - day) * 0.001,
@@ -71,19 +71,14 @@ impl Date {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Scope {
     Calculation,
-    Amount(usize),
-}
-
-impl Scope {
-    fn trigger(self) -> String {
-        match self {
-            Self::Calculation => TRIGGER.into(),
-            Self::Amount(index) => format!("term-{index}"),
-        }
-    }
+    Amount {
+        index: usize,
+        currency: Currency,
+        recent: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -96,80 +91,66 @@ pub(super) struct Edit {
 
 #[derive(Default)]
 pub(super) struct Dates {
-    single_rate: bool,
-    calculation: Option<Date>,
+    calculation: Date,
     amounts: BTreeMap<usize, Date>,
     pub(super) edit: Option<Edit>,
 }
 
-#[cfg(test)]
-fn single_rate_demo() -> Demo {
-    Demo {
-        dates: Some(Dates::single_rate()),
-        ..Demo::default()
-    }
-}
-
-#[cfg(test)]
-fn mixed_date_demo() -> Demo {
-    Demo {
-        dates: Some(Dates {
-            amounts: BTreeMap::from([(0, Date::January(1)), (2, Date::January(2))]),
-            ..Dates::default()
-        }),
-        ..Demo::default()
-    }
-}
-
 impl Dates {
-    pub(super) fn single_rate() -> Self {
-        Self {
-            single_rate: true,
-            ..Self::default()
+    pub(super) fn amount_caption(&self, index: usize) -> Option<String> {
+        self.amounts.get(&index).map(|date| date.caption())
+    }
+
+    pub(super) fn prepare_currency(&mut self, index: usize, code: Currency, recent: bool) {
+        self.edit = Some(self.editor(Scope::Amount {
+            index,
+            currency: code,
+            recent,
+        }));
+    }
+
+    pub(super) fn set_expression_overflows(&mut self, overflows: bool) {
+        if let Some(edit) = &mut self.edit {
+            edit.expression_overflows = overflows;
         }
     }
 
-    pub(super) fn uses_latest_rate(&self) -> bool {
-        self.single_rate && self.calculation_date() == Date::Latest
-    }
-
-    pub(super) fn shows_amount_dates(&self) -> bool {
-        !self.single_rate
-    }
-
-    pub(super) fn reset(&mut self) {
-        if self.shows_amount_dates() {
-            *self = Self::default();
+    fn set_amount_date(&mut self, index: usize, choice: Option<Date>) {
+        if let Some(date) = choice {
+            self.amounts.insert(index, date);
+        } else {
+            self.amounts.remove(&index);
         }
+    }
+
+    pub(super) fn uses_latest_rate(&self, tokens: &[Token]) -> bool {
+        (0..tokens.len())
+            .filter(|&index| is_currency_amount(tokens, index))
+            .all(|index| self.amount_date(index) == Date::Latest)
+    }
+
+    pub(super) fn clear_amounts(&mut self) {
+        self.amounts.clear();
     }
 
     pub(super) fn keep_amounts(&mut self, tokens: &[Token]) {
         self.amounts
-            .retain(|index, _| matches!(tokens.get(*index), Some(Token::Amount(..))));
-    }
-
-    fn calculation_date(&self) -> Date {
-        self.calculation.unwrap_or(if self.single_rate {
-            Date::Latest
-        } else {
-            DEFAULT
-        })
+            .retain(|&index, _| is_currency_amount(tokens, index));
     }
 
     fn amount_date(&self, index: usize) -> Date {
         self.amounts
             .get(&index)
             .copied()
-            .unwrap_or_else(|| self.calculation_date())
+            .unwrap_or(self.calculation)
     }
 
     fn editor(&self, scope: Scope) -> Edit {
         let choice = match scope {
-            Scope::Calculation if self.single_rate => Some(self.calculation_date()),
-            Scope::Calculation => self.calculation,
-            Scope::Amount(index) => self.amounts.get(&index).copied(),
+            Scope::Calculation => Some(self.calculation),
+            Scope::Amount { index, .. } => self.amounts.get(&index).copied(),
         };
-        let calendar = CalendarView::new(choice.map_or(Month::LATEST, Date::month));
+        let calendar = CalendarView::new(choice.unwrap_or(self.calculation).month());
         Edit {
             scope,
             choice,
@@ -211,85 +192,27 @@ impl Dates {
         formatted.into()
     }
 
-    pub(super) fn picker_rate(&self, from: Currency, to: Currency) -> Option<String> {
-        self.single_rate
-            .then(|| picker::format_rate(self.calculation_date().rate(from, to)))
+    pub(super) fn picker_rate(
+        &self,
+        from: Currency,
+        to: Currency,
+        amount: Option<usize>,
+    ) -> String {
+        let date = amount.map_or(self.calculation, |index| self.amount_date(index));
+        picker::format_rate(date.rate(from, to))
     }
 
     pub(super) fn trigger(&self, s: &Demo, p: &Palette, (w, h): (f32, f32)) -> El {
-        if self.single_rate {
-            return self.single_rate_trigger(s, p, w, h < SHORT_DISPLAY_HEIGHT);
-        }
-        let date = self.calculation_date();
-        let mut amount_dates = s
-            .tokens
-            .iter()
-            .enumerate()
-            .filter(|&(index, token)| {
-                matches!(token, Token::Amount(..))
-                    && s.tokens.get(index + 1) != Some(&Token::Op("%"))
-            })
-            .map(|(index, _)| self.amount_date(index));
-        let first = amount_dates.next().unwrap_or(date);
-        let mixed = amount_dates.any(|next| next != first);
-        let top = if mixed {
-            "Mixed dates".to_owned()
-        } else {
-            let rate = picker::format_rate(first.rate(s.from, s.to));
-            format!("1 {} = {rate} {}", s.from.code, s.to.code)
-        };
-        let scope = if !mixed && first != date {
-            format!("All amounts · {}", first.caption())
-        } else if self.calculation.is_some() {
-            format!("This calculation · {}", date.caption())
-        } else {
-            format!("Default · {}", date.caption())
-        };
-        let active = self
-            .edit
-            .is_some_and(|edit| edit.scope == Scope::Calculation);
-        button(TRIGGER, &format!("Calculation date, {top}, {scope}"))
-            .h(40.0)
-            .px(9.0)
-            .gap(6.0)
-            .radius(11.0)
-            .fill(if active {
-                p.accent.alpha(0.10)
-            } else {
-                p.panel
-            })
-            .hover(p.accent.alpha(0.10))
-            .focus_ring(2.0, -2.0, p.accent)
-            .expanded(active)
-            .on_press(|s: &mut Demo, tx: &mut Tx| open(s, Scope::Calculation, tx))
-            .child(
-                col()
-                    .items_end()
-                    .gap(1.0)
-                    .child(
-                        label(
-                            &top,
-                            if w < 310.0 { 11.5 } else { 13.0 },
-                            if mixed { 650.0 } else { 500.0 },
-                            if active { p.accent } else { p.ink },
-                        )
-                        .key("exchange-rate"),
-                    )
-                    .child(label(&scope, 11.0, 500.0, p.muted).key("rate-date-scope")),
-            )
-            .child(icon(&CHEVRON, 13.0).color(if active { p.accent } else { p.muted }))
-    }
-
-    fn single_rate_trigger(&self, s: &Demo, p: &Palette, w: f32, short_display: bool) -> El {
-        let date = match self.calculation_date() {
-            Date::Latest => "Today".into(),
+        let date = match self.calculation {
             YESTERDAY => "Yesterday".into(),
             Date::January(day) => format!("Jan {day}, 2025"),
-            date @ Date::Historical(..) => date.caption(),
+            date => date.caption(),
         };
-        let rate = picker::format_rate(self.calculation_date().rate(s.from, s.to));
+        let rate = self.picker_rate(s.from, s.to, None);
         let quote = format!("1 {} = {rate} {}", s.from.code, s.to.code);
-        let active = self.edit.is_some();
+        let active = self
+            .edit
+            .is_some_and(|edit| matches!(edit.scope, Scope::Calculation));
         let rate_size = if w < 310.0 {
             10.5
         } else if w < 350.0 {
@@ -310,13 +233,12 @@ impl Dates {
             .focus_ring(2.0, -2.0, p.accent)
             .expanded(active)
             .on_press(move |s: &mut Demo, tx: &mut Tx| {
-                open(s, Scope::Calculation, tx);
-                if short_display {
+                s.dates.edit = Some(s.dates.editor(Scope::Calculation));
+                focus_editor(tx);
+                if h < SHORT_DISPLAY_HEIGHT {
                     tx.read_scroll_offset("expression", |s: &mut Demo, position, _| {
-                        if let Some(edit) = s.dates.as_mut().and_then(|dates| dates.edit.as_mut()) {
-                            edit.expression_overflows =
-                                position.is_some_and(|position| position.max[1] > 0.0);
-                        }
+                        s.dates
+                            .set_expression_overflows(position.is_some_and(|pos| pos.max[1] > 0.0));
                     });
                 }
             })
@@ -361,52 +283,6 @@ impl Dates {
             )
     }
 
-    pub(super) fn amount(
-        &self,
-        index: usize,
-        code: Currency,
-        value: &str,
-        face: El,
-        p: &Palette,
-    ) -> El {
-        let scope = Scope::Amount(index);
-        let active = self.edit.is_some_and(|edit| edit.scope == scope);
-        let choice = self.amounts.get(&index);
-        let date = self.amount_date(index).caption();
-        let accessible_date = if choice.is_some() {
-            date
-        } else {
-            format!("{date}, calculation date")
-        };
-        let mut amount = col()
-            .role("button")
-            .label(format!(
-                "Rate date for {}{value}, {accessible_date}",
-                code.symbol
-            ))
-            .focusable(true)
-            .expanded(active)
-            .radius(9.0)
-            .px(5.0)
-            .pb(2.0)
-            .gap(1.0)
-            .items_start()
-            .hover(p.accent.alpha(0.07))
-            .press(p.accent.alpha(0.14))
-            .focus_ring(2.0, -2.0, p.accent)
-            .on_press(move |s: &mut Demo, tx: &mut Tx| open(s, scope, tx))
-            .child(face.key(format!("amount-digits-{index}")));
-        if active {
-            amount = amount.fill(p.accent.alpha(0.12));
-        }
-        if let Some(date) = choice {
-            amount = amount.child(
-                label(&date.caption(), 11.5, 550.0, p.accent).key(format!("amount-date-{index}")),
-            );
-        }
-        amount
-    }
-
     pub(super) fn panel(
         &self,
         s: &Demo,
@@ -417,36 +293,30 @@ impl Dates {
         first_expression_line: Range<f32>,
     ) -> Option<(f32, El)> {
         let edit = self.edit?;
-        let (heading, inherited) = match edit.scope {
-            Scope::Calculation if self.single_rate => ("Rate date".into(), None),
-            Scope::Calculation => (
-                "Calculation date".into(),
-                Some(format!("Use default · {}", DEFAULT.caption())),
-            ),
-            Scope::Amount(index) => {
-                let Token::Amount(code, n) = &s.tokens[index] else {
-                    unreachable!();
-                };
-                (
-                    format!("Rate date · {}{n}", code.unwrap_or(s.from).symbol),
-                    Some(format!(
-                        "Use calculation date · {}",
-                        self.calculation_date().caption()
-                    )),
-                )
-            }
-        };
+        if matches!(edit.scope, Scope::Amount { .. }) {
+            return Some((
+                0.0,
+                self.currency_panel(
+                    s,
+                    p,
+                    (w, viewport_height),
+                    keypad_height,
+                    edit,
+                    first_expression_line,
+                ),
+            ));
+        }
+        let heading = "Rate date";
         let roomy = ((keypad_height - 425.0) / 109.0).clamp(0.0, 1.0);
-        let (compact, spacing, h, roomy) = if self.single_rate {
-            let regular = SheetSpacing::regular(roomy);
+        let regular = SheetSpacing::regular(roomy);
+        let (compact, spacing, h, roomy) =
             if regular.preferred_height(w, false, roomy) <= keypad_height {
                 (false, regular, keypad_height, roomy)
             } else if viewport_height < SHORT_DISPLAY_HEIGHT {
                 let overlay = SheetSpacing::regular(1.0);
                 let natural_height = overlay.preferred_height(w, false, 1.0).ceil();
                 let natural_top = viewport_height - natural_height;
-                // A scrolled expression can start mid-line. Cover the input when its visible
-                // first line would be cut, leaving the From and quote row above the sheet.
+                // Cover the input when the edge would cut a visible line, keeping From above the sheet.
                 let top = if edit.expression_overflows || natural_top < first_expression_line.end {
                     first_expression_line.start - 3.0
                 } else {
@@ -465,37 +335,16 @@ impl Dates {
                     keypad_height.max(preferred.min(available_height)),
                     roomy,
                 )
-            }
-        } else {
-            let compact = keypad_height < 405.0;
-            (compact, SheetSpacing::mixed(compact), keypad_height, roomy)
-        };
+            };
         let content_width = w - 2.0 * spacing.margin;
-        let options = if let Some(inherited) = inherited {
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    option("rate-date-inherit", &inherited, None, edit, p)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(option("rate-date-latest", "Latest", Some(Date::Latest), edit, p).w(72.0))
-        } else {
-            quick_dates(edit, p, content_width, spacing.quick_height)
-        };
-        let calendar = if self.single_rate {
-            single_rate_calendar(
-                edit,
-                p,
-                content_width,
-                h - spacing.fixed_height(),
-                compact,
-                roomy,
-            )
-        } else {
-            mixed_date_calendar(edit, p, w, compact)
-        };
+        let calendar = calendar(
+            edit,
+            p,
+            content_width,
+            h - spacing.fixed_height(),
+            compact,
+            roomy,
+        );
         let mut panel = col()
             .absolute(0.0, viewport_height - h)
             .size(w, h)
@@ -511,9 +360,9 @@ impl Dates {
                 Curve::tween(0.21, Easing::EASE_IN),
             )
             .role("dialog")
-            .label(heading.clone())
+            .label(heading)
             .modal_tx(true, close)
-            .focus_return(edit.scope.trigger())
+            .focus_return(TRIGGER)
             .px(spacing.margin)
             .py(spacing.vertical_margin)
             .gap(spacing.panel_gap)
@@ -524,8 +373,7 @@ impl Dates {
                     .w_full()
                     .center_y()
                     .justify_between()
-                    .pl(if self.single_rate { 0.0 } else { 3.0 })
-                    .child(label(&heading, 23.0, 650.0, p.ink).key("rate-date-heading"))
+                    .child(label(heading, 23.0, 650.0, p.ink).key("rate-date-heading"))
                     .child(
                         button(CLOSE, "Close rate date")
                             .size(spacing.close_size, spacing.close_size)
@@ -544,30 +392,132 @@ impl Dates {
                     .min_h(0.0)
                     .gap(spacing.content_gap)
                     .scroll(rune::ScrollSpec::default())
-                    .child(options)
+                    .child(quick_dates(edit, p, content_width, spacing.quick_height))
                     .child(calendar),
             );
-        if self.single_rate && edit.calendar.can_go_back() {
+        if edit.calendar.can_go_back() {
             panel = panel.on_key_preview(navigation::keyboard_back);
         }
-        if !self.single_rate {
-            panel = panel.child(
-                button("rate-date-apply", "Apply rate date")
-                    .w_full()
-                    .h(if compact { 40.0 } else { 46.0 })
-                    .radius(13.0)
-                    .fill(p.accent)
-                    .focus_ring(2.0, -3.0, p.bg)
-                    .on_press(commit)
-                    .child(label("Apply", 15.0, 650.0, p.bg)),
-            );
-        }
-        let display_reserve = if self.single_rate && compact {
+        let display_reserve = if compact {
             (h - keypad_height).max(0.0)
         } else {
             0.0
         };
         Some((display_reserve, panel))
+    }
+
+    fn currency_panel(
+        &self,
+        s: &Demo,
+        p: &Palette,
+        (w, h): (f32, f32),
+        keypad_height: f32,
+        edit: Edit,
+        first_expression_line: Range<f32>,
+    ) -> El {
+        let Scope::Amount {
+            index,
+            currency,
+            recent,
+        } = edit.scope
+        else {
+            unreachable!();
+        };
+        let value = match s.tokens.get(index) {
+            Some(Token::Amount(_, n)) if !n.is_empty() => n,
+            _ => "0",
+        };
+        let heading = format!("Rate date · {} {value}", currency.code);
+        let inherited = self.calculation.caption();
+        let roomy = ((keypad_height - 425.0) / 109.0).clamp(0.0, 1.0);
+        let short = h < SHORT_DISPLAY_HEIGHT;
+        let spacing = if short {
+            SheetSpacing {
+                close_size: 38.0,
+                ..SheetSpacing::compact()
+            }
+        } else {
+            SheetSpacing::regular(roomy)
+        };
+        let preferred =
+            spacing.preferred_height(w, short, roomy) + INHERIT_HEIGHT + spacing.content_gap;
+        let height = if short && preferred > keypad_height {
+            let natural_top = h - preferred.ceil();
+            // If the calendar would cross the visible expression, cover it while keeping From visible.
+            let top = if edit.expression_overflows || natural_top < first_expression_line.end {
+                first_expression_line.start - 3.0
+            } else {
+                natural_top
+            };
+            (h - top).max(keypad_height)
+        } else {
+            keypad_height
+        };
+        let width = w - 2.0 * spacing.margin;
+        let calendar_height =
+            (height - spacing.fixed_height() - spacing.content_gap - INHERIT_HEIGHT).max(213.0);
+        col()
+            .absolute(0.0, h - height)
+            .size(w, height)
+            .key("rate-date-panel")
+            .transition(Transition::move_edge(rune::Edge::Leading).fade_last(0.01))
+            .transition_motion(
+                Curve::tween(0.27, Easing::cubic(0.22, 0.80, 0.24, 1.0)),
+                Curve::tween(0.21, Easing::EASE_IN),
+            )
+            .instant_changes()
+            .role("dialog")
+            .label(heading.clone())
+            .modal_tx(true, close)
+            .focus_return(picker::choice_key(currency, recent))
+            .px(spacing.margin)
+            .py(spacing.vertical_margin)
+            .gap(spacing.panel_gap)
+            .corners([24.0, 24.0, 0.0, 0.0])
+            .fill(p.panel)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(9.0)
+                    .child(
+                        label(&heading, 18.0, 650.0, p.ink)
+                            .key("rate-date-heading")
+                            .shrink()
+                            .wrap(),
+                    )
+                    .child(
+                        button(CLOSE, "Back to currencies")
+                            .size(spacing.close_size, spacing.close_size)
+                            .radius(spacing.close_size / 2.0)
+                            .fill(p.key)
+                            .focus_ring(2.0, -2.0, p.accent)
+                            .on_press(close)
+                            .child(icon(&navigation::PREVIOUS, 19.0).color(p.ink)),
+                    ),
+            )
+            .child(
+                col()
+                    .key("rate-date-content")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .gap(spacing.content_gap)
+                    .scroll(rune::ScrollSpec::default())
+                    .child(quick_dates(edit, p, width, spacing.quick_height))
+                    .child(calendar(edit, p, width, calendar_height, short, roomy))
+                    .child(
+                        option(
+                            "rate-date-inherit",
+                            &format!("Use calculation date · {inherited}"),
+                            None,
+                            edit,
+                            p,
+                        )
+                        .w_full(),
+                    ),
+            )
     }
 }
 
@@ -603,19 +553,6 @@ impl SheetSpacing {
         }
     }
 
-    fn mixed(compact: bool) -> Self {
-        let margin = if compact { 12.0 } else { 18.0 };
-        let gap = if compact { 7.0 } else { 14.0 };
-        Self {
-            margin,
-            vertical_margin: margin,
-            close_size: 36.0,
-            panel_gap: gap,
-            content_gap: gap,
-            quick_height: 42.0,
-        }
-    }
-
     fn fixed_height(&self) -> f32 {
         2.0 * self.vertical_margin
             + self.close_size
@@ -633,34 +570,37 @@ impl SheetSpacing {
     }
 }
 
-fn open(s: &mut Demo, scope: Scope, tx: &mut Tx) {
-    let dates = s.dates.as_mut().unwrap();
-    dates.edit = Some(dates.editor(scope));
-    if dates.single_rate {
-        tx.scroll_to_instant("rate-date-content", 0.0, 0.0);
-    }
+pub(super) fn focus_editor(tx: &mut Tx) {
+    tx.scroll_to_instant("rate-date-content", 0.0, 0.0);
     tx.focus(CLOSE, false);
     tx.animated();
 }
 
 fn close(s: &mut Demo, tx: &mut Tx) {
-    s.dates.as_mut().unwrap().edit = None;
+    s.dates.edit = None;
     tx.animated();
 }
 
-fn commit(s: &mut Demo, tx: &mut Tx) {
-    let previous = s.result();
-    let dates = s.dates.as_mut().unwrap();
-    let Some(edit) = dates.edit else {
+fn commit(s: &mut Demo, tx: &mut Tx, date: Option<Date>) {
+    let Some(edit) = s.dates.edit else {
         return;
     };
-    match (edit.scope, edit.choice) {
-        (Scope::Calculation, choice) => dates.calculation = choice,
-        (Scope::Amount(index), Some(date)) => {
-            dates.amounts.insert(index, date);
+    let previous = s.result();
+    match edit.scope {
+        Scope::Calculation => {
+            if let Some(date) = date {
+                s.dates.calculation = date;
+            }
         }
-        (Scope::Amount(index), None) => {
-            dates.amounts.remove(&index);
+        Scope::Amount {
+            index, currency, ..
+        } => {
+            s.choose_amount_currency(index, currency);
+            s.dates.set_amount_date(index, date);
+            if s.amount_target.is_none() {
+                tx.scroll_into_view("caret");
+            }
+            s.dismiss(tx);
         }
     }
     close(s, tx);
@@ -674,18 +614,7 @@ fn choice_button(key: &str, name: &str, choice: Option<Date>, edit: Edit, p: &Pa
         .hover(p.accent.alpha(0.10))
         .press(p.accent.alpha(0.15))
         .focus_ring(2.0, -2.0, p.accent)
-        .on_press(move |s: &mut Demo, tx: &mut Tx| {
-            if let Some(dates) = s.dates.as_mut()
-                && let Some(edit) = dates.edit.as_mut()
-            {
-                edit.choice = choice;
-                if dates.single_rate {
-                    commit(s, tx);
-                } else {
-                    tx.instant();
-                }
-            }
-        })
+        .on_press(move |s: &mut Demo, tx: &mut Tx| commit(s, tx, choice))
 }
 
 fn quick_dates(edit: Edit, p: &Palette, width: f32, height: f32) -> El {
@@ -764,7 +693,7 @@ fn quick_dates(edit: Edit, p: &Palette, width: f32, height: f32) -> El {
 fn option(key: &str, name: &str, choice: Option<Date>, edit: Edit, p: &Palette) -> El {
     let selected = edit.choice == choice;
     choice_button(key, name, choice, edit, p)
-        .h(38.0)
+        .h(INHERIT_HEIGHT)
         .px(7.0)
         .radius(10.0)
         .fill(if selected {
@@ -827,14 +756,7 @@ impl DayCalendarSpacing {
     }
 }
 
-fn single_rate_calendar(
-    edit: Edit,
-    p: &Palette,
-    width: f32,
-    available: f32,
-    compact: bool,
-    roomy: f32,
-) -> El {
+fn calendar(edit: Edit, p: &Palette, width: f32, available: f32, compact: bool, roomy: f32) -> El {
     if edit.calendar.can_go_back() {
         return navigation::pick_period(edit.calendar, p, width, available, compact);
     }
@@ -866,7 +788,6 @@ fn single_rate_calendar(
             page,
             day_height,
             row_gap(page),
-            true,
             page == month,
             compact,
         )
@@ -890,43 +811,6 @@ fn single_rate_calendar(
         .child(grid)
 }
 
-fn mixed_date_calendar(edit: Edit, p: &Palette, width: f32, compact: bool) -> El {
-    let day_height = if compact {
-        30.0
-    } else {
-        (width * 0.116).clamp(38.0, 48.0).floor()
-    };
-    col()
-        .key("rate-date-calendar")
-        .w_full()
-        .padding(if compact { 7.0 } else { 9.0 })
-        .gap(4.0)
-        .radius(14.0)
-        .fill(p.key)
-        .child(
-            row()
-                .w_full()
-                .center()
-                .child(label(MONTH, 15.0, 650.0, p.ink)),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(2.0)
-                .child(weekdays(p, if compact { 18.0 } else { 22.0 }, 11.0))
-                .child(month_days(
-                    edit,
-                    p,
-                    Month::LATEST,
-                    day_height,
-                    2.0,
-                    false,
-                    true,
-                    false,
-                )),
-        )
-}
-
 fn weekdays(p: &Palette, height: f32, size: f32) -> El {
     let mut weekdays = row().w_full();
     for day in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] {
@@ -948,7 +832,6 @@ fn month_days(
     month: Month,
     day_height: f32,
     row_gap: f32,
-    single_rate: bool,
     interactive: bool,
     compact: bool,
 ) -> El {
@@ -962,88 +845,62 @@ fn month_days(
         }
         for column in 0..7 {
             let day = (week * 7 + column + 1).checked_sub(first);
-            let cell =
-                if let Some(day) = day.filter(|day| (1..=last).contains(day)) {
-                    // In the single-date demo, January 31 uses the same quote as Today.
-                    let today = single_rate && month == Month::LATEST && day == TODAY_DAY;
-                    let date = if today {
-                        Date::Latest
-                    } else if month == Month::LATEST {
-                        Date::January(day)
-                    } else {
-                        Date::Historical(month, day)
-                    };
-                    let selected = edit.choice == Some(date);
-                    let control = if interactive {
-                        let mut caption = format!("{} {day}, {}", month.name(), month.year);
-                        if today {
-                            caption.push_str(", Today");
-                        }
-                        choice_button(
-                            &format!("rate-date-day-{day}"),
-                            &caption,
-                            Some(date),
-                            edit,
-                            p,
-                        )
-                    } else {
-                        row().center()
-                    };
-                    let numeral = label(
+            let cell = if let Some(day) = day.filter(|day| (1..=last).contains(day)) {
+                let today = month == Month::LATEST && day == TODAY_DAY;
+                let date = if today {
+                    Date::Latest
+                } else if month == Month::LATEST {
+                    Date::January(day)
+                } else {
+                    Date::Historical(month, day)
+                };
+                let selected = edit.choice == Some(date);
+                let face = if selected { p.accent } else { p.key };
+                let face_size = if compact {
+                    (day_height - 4.0).min(28.0)
+                } else {
+                    day_height
+                };
+                let disc = row()
+                    .size(face_size, face_size)
+                    .center()
+                    .radius(face_size / 2.0)
+                    .fill(face)
+                    .child(label(
                         &day.to_string(),
-                        if single_rate && day_height >= 36.0 {
-                            16.0
-                        } else {
-                            14.0
-                        },
+                        if day_height >= 36.0 { 16.0 } else { 14.0 },
                         if selected { 650.0 } else { 500.0 },
                         if selected { p.bg } else { p.ink },
-                    );
-                    if single_rate {
-                        let face = if selected { p.accent } else { p.key };
-                        let face_size = if compact {
-                            (day_height - 4.0).min(28.0)
-                        } else {
-                            day_height
-                        };
-                        let disc = row()
-                            .size(face_size, face_size)
-                            .center()
-                            .radius(face_size / 2.0)
-                            .fill(face)
-                            .child(numeral);
-                        if interactive {
-                            control
-                                .hover(Color::TRANSPARENT)
-                                .press(Color::TRANSPARENT)
-                                .hover_group_pointer()
-                                .radius(day_height / 2.0)
-                                .focus_ring(2.0, -1.0, if selected { p.ink } else { p.accent })
-                                .child(disc.key(format!("rate-date-day-face-{day}")).group_fill(
-                                    face.mix(if selected { p.bg } else { p.ink }, 0.10),
-                                ))
-                        } else {
-                            control.child(disc)
-                        }
-                    } else {
-                        control.radius(9.0).child(
-                            row()
-                                .size(day_height - 2.0, day_height - 2.0)
-                                .center()
-                                .radius(9.0)
-                                .fill(if selected {
-                                    p.accent
-                                } else {
-                                    Color::TRANSPARENT
-                                })
-                                .child(numeral),
-                        )
+                    ));
+                if interactive {
+                    let mut caption = format!("{} {day}, {}", month.name(), month.year);
+                    if today {
+                        caption.push_str(", Today");
                     }
-                } else if interactive {
-                    row().key(format!("rate-date-blank-{week}-{column}"))
+                    choice_button(
+                        &format!("rate-date-day-{day}"),
+                        &caption,
+                        Some(date),
+                        edit,
+                        p,
+                    )
+                    .hover(Color::TRANSPARENT)
+                    .press(Color::TRANSPARENT)
+                    .hover_group_pointer()
+                    .radius(day_height / 2.0)
+                    .focus_ring(2.0, -1.0, if selected { p.ink } else { p.accent })
+                    .child(
+                        disc.key(format!("rate-date-day-face-{day}"))
+                            .group_fill(face.mix(if selected { p.bg } else { p.ink }, 0.10)),
+                    )
                 } else {
-                    row()
-                };
+                    row().center().child(disc)
+                }
+            } else if interactive {
+                row().key(format!("rate-date-blank-{week}-{column}"))
+            } else {
+                row()
+            };
             line = line.child(cell.grow(1.0).min_w(0.0).h(day_height));
         }
         days = days.child(line);
@@ -1055,12 +912,6 @@ fn month_days(
 mod tests {
     use super::*;
     use rune::{ElementInfo, Env, Key, KeyEvent, Runtime, TouchPhase};
-
-    fn preview(size: (f32, f32), dark: bool) -> Runtime<Demo> {
-        let mut rt = Runtime::new(mixed_date_demo(), view, size, Env::new(dark, 1.0));
-        rt.frame(0.0);
-        rt
-    }
 
     fn element(rt: &Runtime<Demo>, key: &str) -> ElementInfo {
         rt.elements()
@@ -1081,12 +932,7 @@ mod tests {
     #[test]
     fn calendar_navigation_keeps_the_quote_pending_until_a_day_is_picked() {
         for dark in [false, true] {
-            let mut rt = Runtime::new(
-                single_rate_demo(),
-                view,
-                (414.0, 896.0),
-                Env::new(dark, 1.0),
-            );
+            let mut rt = Runtime::new(Demo::default(), view, (414.0, 896.0), Env::new(dark, 1.0));
             rt.frame(0.0);
             let result = caption(&rt, "result");
             let quote = caption(&rt, "exchange-rate");
@@ -1188,12 +1034,7 @@ mod tests {
 
     #[test]
     fn calendar_navigation_respects_the_start_date_and_common_years() {
-        let mut rt = Runtime::new(
-            single_rate_demo(),
-            view,
-            (414.0, 896.0),
-            Env::new(false, 1.0),
-        );
+        let mut rt = Runtime::new(Demo::default(), view, (414.0, 896.0), Env::new(false, 1.0));
         rt.frame(0.0);
         let result = caption(&rt, "result");
         let quote = caption(&rt, "exchange-rate");
@@ -1236,12 +1077,7 @@ mod tests {
 
     #[test]
     fn calendar_swipes_step_once_without_clicking_the_day() {
-        let mut rt = Runtime::new(
-            single_rate_demo(),
-            view,
-            (414.0, 896.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt = Runtime::new(Demo::default(), view, (414.0, 896.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.click(TRIGGER);
         settle(&mut rt);
@@ -1294,7 +1130,7 @@ mod tests {
             ((414.0, 896.0), false),
             ((414.0, 896.0), true),
         ] {
-            let mut rt = Runtime::new(single_rate_demo(), view, size, Env::new(false, 1.0));
+            let mut rt = Runtime::new(Demo::default(), view, size, Env::new(false, 1.0));
             rt.set_system_reduced_motion(reduced);
             rt.frame(0.0);
             rt.click(TRIGGER);
@@ -1355,7 +1191,7 @@ mod tests {
             ((320.0, 568.0), 34.0, 284.0 / 7.0),
             ((320.0, 640.0), 28.0, 296.0 / 7.0),
         ] {
-            let mut rt = Runtime::new(single_rate_demo(), view, size, Env::new(false, 1.0));
+            let mut rt = Runtime::new(Demo::default(), view, size, Env::new(false, 1.0));
             rt.frame(0.0);
             rt.click(TRIGGER);
             settle(&mut rt);
@@ -1387,14 +1223,13 @@ mod tests {
     #[test]
     fn calendar_overlays_a_stationary_calculator_and_fits_all_levels_at_compact_size() {
         for (size, chrome_height, expanded, overlay_top) in [
-            ((320.0, 568.0), 0.0, false, Some(100.0)),
+            ((320.0, 568.0), 0.0, false, Some(67.0)),
             ((320.0, 568.0), 32.0, false, Some(83.0)),
             ((320.0, 568.0), 32.0, true, Some(83.0)),
             ((320.0, 640.0), 0.0, false, None),
             ((414.0, 896.0), 32.0, true, None),
         ] {
             let demo = Demo {
-                dates: Some(Dates::single_rate()),
                 expanded,
                 ..Demo::long()
             };
@@ -1414,6 +1249,7 @@ mod tests {
                 "7",
             ];
             let closed = calculator_keys.map(|key| element(&rt, key).rect);
+            let expression_offset = rt.scroll_offset_f64("expression");
             let quote = caption(&rt, "result");
             rt.click(TRIGGER);
             rt.frame(0.06);
@@ -1443,17 +1279,14 @@ mod tests {
                     let [_, y, _, h] = element(&rt, key).rect;
                     assert!(y + h <= panel[1]);
                 }
-                if chrome_height > 0.0 {
-                    assert!(panel[1] < first.rect[1]);
-                } else {
-                    assert!(first.rect[1] + first.rect[3] <= panel[1]);
-                }
                 for term in rt.elements().into_iter().filter(|el| {
-                    el.key
-                        .as_deref()
-                        .is_some_and(|key| key.starts_with("term-"))
+                    el.visible[3] > 0.0
+                        && el
+                            .key
+                            .as_deref()
+                            .is_some_and(|key| key.starts_with("term-"))
                 }) {
-                    let [_, y, _, h] = term.rect;
+                    let [_, y, _, h] = term.visible;
                     assert!(y + h <= panel[1] || y >= panel[1], "{term:?}");
                 }
                 for key in ["expression-divider", "to", "result", "term-10"] {
@@ -1462,11 +1295,8 @@ mod tests {
             } else {
                 assert!(result.rect[1] + result.rect[3] <= panel[1]);
             }
-            for term in [first, last] {
-                assert_eq!(term.visible, term.rect, "{size:?}, {expanded}: {term:?}");
-                assert!(term.rect[1] + term.rect[3] <= result.rect[1]);
-            }
-            assert_eq!(rt.scroll_offset_f64("expression"), Some((0.0, 0.0)));
+            assert!(last.rect[1] + last.rect[3] <= result.rect[1]);
+            assert_eq!(rt.scroll_offset_f64("expression"), expression_offset);
             let january = element(&rt, "rate-date-day-31");
             assert_eq!(january.visible, january.rect);
             rt.click("rate-date-prev-month");
@@ -1494,6 +1324,7 @@ mod tests {
             rt.click(CLOSE);
             rt.frame(0.05);
             assert_eq!(calculator_keys.map(|key| element(&rt, key).rect), closed);
+            assert_eq!(rt.scroll_offset_f64("expression"), expression_offset);
             if let Some(top) = overlay_top {
                 let exiting = rt
                     .elements()
@@ -1512,10 +1343,7 @@ mod tests {
 
     #[test]
     fn calendar_covers_a_scrolled_expression_and_restores_its_offset() {
-        let mut demo = Demo {
-            dates: Some(Dates::single_rate()),
-            ..Demo::long()
-        };
+        let mut demo = Demo::long();
         for _ in 0..8 {
             demo.tokens
                 .extend([Token::Op("+"), Token::Amount(None, "1234.56".into())]);
@@ -1553,12 +1381,10 @@ mod tests {
     }
 
     #[test]
-    fn single_rate_date_commits_the_whole_expression_without_moving_the_layout() {
+    fn calculation_date_updates_inherited_amounts_without_moving_the_layout() {
         for dark in [false, true] {
             for size in [(414.0, 896.0), (320.0, 640.0)] {
-                let mut normal = Runtime::new(Demo::default(), view, size, Env::new(dark, 1.0));
-                let mut rt = Runtime::new(single_rate_demo(), view, size, Env::new(dark, 1.0));
-                normal.frame(0.0);
+                let mut rt = Runtime::new(Demo::default(), view, size, Env::new(dark, 1.0));
                 rt.frame(0.0);
                 let base_keys = [
                     "from",
@@ -1569,11 +1395,9 @@ mod tests {
                     "7",
                     "to",
                 ];
-                for key in base_keys {
-                    assert_eq!(element(&rt, key).rect, element(&normal, key).rect);
-                }
+                let initial_layout = base_keys.map(|key| element(&rt, key).rect);
                 for key in ["term-0", "term-2", "term-4"] {
-                    assert!(!element(&rt, key).focusable);
+                    assert!(element(&rt, key).focusable);
                 }
                 assert_eq!(caption(&rt, "exchange-rate"), "1 USD = 3.9200 PLN");
                 assert_eq!(caption(&rt, "rate-date-scope"), "Today");
@@ -1621,9 +1445,7 @@ mod tests {
                 );
                 assert!(rt.find("rate-date-inherit").is_none());
                 assert!(rt.find("rate-date-apply").is_none());
-                for key in base_keys {
-                    assert_eq!(element(&rt, key).rect, element(&normal, key).rect);
-                }
+                assert_eq!(base_keys.map(|key| element(&rt, key).rect), initial_layout);
                 rt.click("rate-date-day-10");
                 settle(&mut rt);
                 assert!(rt.find("rate-date-panel").is_none());
@@ -1631,6 +1453,17 @@ mod tests {
                 assert_eq!(caption(&rt, "rate-date-scope"), "Jan 10, 2025");
                 assert_eq!(caption(&rt, "exchange-rate"), "1 USD = 3.8760 PLN");
                 assert_eq!(caption(&rt, "result"), "1,209.96");
+                for (key, initial) in base_keys.into_iter().zip(initial_layout) {
+                    let rect = element(&rt, key).rect;
+                    if key == "result" {
+                        assert_eq!(
+                            (rect[0] + rect[2], rect[1], rect[3]),
+                            (initial[0] + initial[2], initial[1], initial[3])
+                        );
+                    } else {
+                        assert_eq!(rect, initial, "{key}");
+                    }
+                }
 
                 for use_escape in [false, true] {
                     rt.click(TRIGGER);
@@ -1662,13 +1495,8 @@ mod tests {
     }
 
     #[test]
-    fn single_rate_date_uses_the_same_quotes_for_keypad_edits_and_currency_pickers() {
-        let mut rt = Runtime::new(
-            single_rate_demo(),
-            view,
-            (414.0, 896.0),
-            Env::new(true, 1.0),
-        );
+    fn inherited_date_uses_the_same_quotes_for_keypad_edits_and_currency_pickers() {
+        let mut rt = Runtime::new(Demo::default(), view, (414.0, 896.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.click(TRIGGER);
         settle(&mut rt);
@@ -1734,12 +1562,7 @@ mod tests {
     #[test]
     fn quick_picks_and_calendar_days_keep_the_same_selection_and_rate() {
         for dark in [false, true] {
-            let mut rt = Runtime::new(
-                single_rate_demo(),
-                view,
-                (320.0, 568.0),
-                Env::new(dark, 1.0),
-            );
+            let mut rt = Runtime::new(Demo::default(), view, (320.0, 568.0), Env::new(dark, 1.0));
             rt.frame(0.0);
             for (quick, day, date, rate, result) in [
                 (
@@ -1950,120 +1773,5 @@ mod tests {
         rt.click("rate-date-icon");
         settle(&mut rt);
         assert_eq!(caption(&rt, "rate-date-heading"), "Rate date");
-    }
-
-    #[test]
-    fn calculation_date_changes_only_inherited_amounts_and_amount_date_changes_only_one() {
-        let mut rt = preview((414.0, 896.0), true);
-        assert_eq!(caption(&rt, "exchange-rate"), "Mixed dates");
-        assert_eq!(caption(&rt, "rate-date-scope"), "Default · Jan 3");
-        assert_eq!(caption(&rt, "amount-date-0"), "Jan 1");
-        assert_eq!(caption(&rt, "amount-date-2"), "Jan 2");
-        assert_eq!(caption(&rt, "result"), "1,205.29");
-        assert!(
-            !rt.elements()
-                .iter()
-                .any(|el| el.key.as_deref() == Some("amount-date-4"))
-        );
-
-        rt.click(TRIGGER);
-        settle(&mut rt);
-        assert_eq!(caption(&rt, "rate-date-heading"), "Calculation date");
-        rt.click("rate-date-day-10");
-        assert_eq!(caption(&rt, "result"), "1,205.29");
-        rt.click("rate-date-apply");
-        settle(&mut rt);
-        assert_eq!(caption(&rt, "rate-date-scope"), "This calculation · Jan 10");
-        assert_eq!(caption(&rt, "amount-date-0"), "Jan 1");
-        assert_eq!(caption(&rt, "amount-date-2"), "Jan 2");
-        assert_eq!(caption(&rt, "result"), "1,204.78");
-        assert_eq!(
-            rt.state.dates.as_ref().unwrap().amount_date(4),
-            Date::January(10)
-        );
-
-        rt.click("term-2");
-        settle(&mut rt);
-        assert_eq!(caption(&rt, "rate-date-heading"), "Rate date · €85");
-        rt.click("rate-date-day-12");
-        rt.click("rate-date-apply");
-        settle(&mut rt);
-        assert_eq!(caption(&rt, "rate-date-scope"), "This calculation · Jan 10");
-        assert_eq!(caption(&rt, "amount-date-0"), "Jan 1");
-        assert_eq!(caption(&rt, "amount-date-2"), "Jan 12");
-        assert_eq!(caption(&rt, "result"), "1,205.63");
-
-        for key in ["term-0", "term-2"] {
-            rt.click(key);
-            settle(&mut rt);
-            rt.click("rate-date-inherit");
-            rt.click("rate-date-apply");
-            settle(&mut rt);
-        }
-        assert_eq!(caption(&rt, "exchange-rate"), "1 USD = 3.8760 PLN");
-        assert_eq!(caption(&rt, "result"), "1,209.96");
-        assert!(rt.state.dates.as_ref().unwrap().amounts.is_empty());
-
-        rt.click(TRIGGER);
-        settle(&mut rt);
-        rt.click("rate-date-latest");
-        rt.click("rate-date-apply");
-        settle(&mut rt);
-        assert_eq!(caption(&rt, "rate-date-scope"), "This calculation · Latest");
-        assert_eq!(caption(&rt, "result"), "1,221.25");
-        rt.click(TRIGGER);
-        settle(&mut rt);
-        rt.click("rate-date-inherit");
-        rt.click("rate-date-apply");
-        settle(&mut rt);
-        assert_eq!(caption(&rt, "rate-date-scope"), "Default · Jan 3");
-    }
-
-    #[test]
-    fn editor_keeps_both_layouts_stable_and_discards_changes_on_close_or_escape() {
-        for dark in [false, true] {
-            for size in [(414.0, 896.0), (320.0, 640.0)] {
-                let mut rt = preview(size, dark);
-                let formula = element(&rt, "expression").rect;
-                let result = element(&rt, "result").rect;
-                let keypad = element(&rt, "keypad").rect;
-                let digits = element(&rt, "amount-digits-2").rect;
-                assert_eq!(digits[1], element(&rt, "term-1").rect[1]);
-                assert_eq!(digits[1], element(&rt, "amount-digits-4").rect[1]);
-                assert!(element(&rt, "amount-date-2").rect[1] >= digits[1] + digits[3]);
-                assert!(element(&rt, "term-2").focusable);
-
-                rt.click("term-2");
-                settle(&mut rt);
-                let panel = element(&rt, "rate-date-panel").rect;
-                assert_eq!(panel, keypad);
-                let apply = element(&rt, "rate-date-apply").rect;
-                let end_of_calendar = element(&rt, "rate-date-day-31").rect;
-                assert!(
-                    end_of_calendar[1] + end_of_calendar[3] < apply[1],
-                    "{size:?}: keypad {keypad:?}, final day {end_of_calendar:?}, apply {apply:?}"
-                );
-                assert!(apply[1] + apply[3] <= size.1);
-                assert_eq!(element(&rt, "expression").rect, formula);
-                assert_eq!(element(&rt, "result").rect, result);
-                assert_eq!(element(&rt, "amount-digits-2").rect, digits);
-
-                rt.click("rate-date-day-6");
-                rt.click(CLOSE);
-                settle(&mut rt);
-                assert_eq!(caption(&rt, "amount-date-2"), "Jan 2");
-                assert_eq!(caption(&rt, "result"), "1,205.29");
-
-                rt.click("term-4");
-                settle(&mut rt);
-                assert_eq!(caption(&rt, "rate-date-heading"), "Rate date · £24");
-                rt.click("rate-date-latest");
-                rt.key(KeyEvent::from(Key::Escape));
-                settle(&mut rt);
-                assert!(rt.state.dates.as_ref().unwrap().edit.is_none());
-                assert_eq!(caption(&rt, "result"), "1,205.29");
-                assert!(element(&rt, "term-4").focused);
-            }
-        }
     }
 }

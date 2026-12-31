@@ -14,7 +14,10 @@ pub fn playground(explicit_size: bool) -> Playground<()> {
     ))
 }
 
-pub fn run_preview(args: Vec<String>) {
+pub fn run_preview(name: &str, args: Vec<String>) -> Result<(), String> {
+    if name != DEFAULT {
+        return Err(format!("Unknown preview: {name}"));
+    }
     let spec = AppSpec {
         min_size: Some((280.0, 320.0)),
         ..AppSpec::new(
@@ -25,6 +28,7 @@ pub fn run_preview(args: Vec<String>) {
         )
     };
     App::new(spec).args(args).run();
+    Ok(())
 }
 
 #[cfg(test)]
